@@ -1,0 +1,4 @@
+interface:
+  display_name: "夸克资源商品化打包"
+  short_description: "将夸克网盘资源体检、清洗、主图改造并导出闲鱼标准导入包"
+  default_prompt: "Use $kuake-product-packaging to audit the target Quark drive folder read-only, align Goofish category and cover rules with the user, draft any missing descriptions for approval, run concurrent batch export with 1080x1080 enhanced covers and Episode-1 previews, validate every batch ZIP in memory, visually inspect sample covers, and deliver the final import bundles."

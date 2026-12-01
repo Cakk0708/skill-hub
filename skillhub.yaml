@@ -128,6 +128,7 @@ projects:
       - ui-control-protocol-update
       - ui-semantic-locator
       - django-test
+      - kuake-product-packaging
     rules:
       - pen
     rule_index:
