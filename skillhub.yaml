@@ -129,6 +129,7 @@ projects:
       - ui-semantic-locator
       - django-test
       - kuake-product-packaging
+      - goofish-product-template
     rules:
       - pen
     rule_index:
