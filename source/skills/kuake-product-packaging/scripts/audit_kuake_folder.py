@@ -1,10 +1,11 @@
-"""夸克网盘目录只读体检与标准商品导入包（goofish-product-import/v1）自动校验 CLI。"""
+"""夸克网盘多品类目录只读体检与标准商品导入包（goofish-product-import/v1）自动校验 CLI。"""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import zipfile
 
@@ -62,17 +63,14 @@ def _setup_django(backend_dir: Path, *, migrate_memory_db: bool = False) -> None
         call_command('migrate', verbosity=0)
 
 
-def _run_scan(args: argparse.Namespace) -> int:
+def _run_scan_short_drama(args: argparse.Namespace) -> int:
     """
-    只读并发扫描夸克父目录并按标准清洗规则执行内存推演，打印完整体检摘要。
+    短剧/影视模式：只读并发扫描夸克父目录并按标准清洗规则执行内存推演，打印完整体检摘要。
 
     params:
         args: argparse 解析后的命令行参数
     return: 进程退出码（0 表示成功，非 0 表示扫描失败）
     """
-    backend_dir = _locate_backend_dir(args.backend_dir)
-    _setup_django(backend_dir, migrate_memory_db=False)
-
     from utils.kuake import extract_file_list
     from apps.BDM.kuake.parser import aggregate_drama_folders
     from apps.BDM.kuake.services import _fetch_single_folder_parsed, create_kuake_service
@@ -91,11 +89,8 @@ def _run_scan(args: argparse.Namespace) -> int:
     if args.limit and args.limit > 0:
         child_dirs = child_dirs[:args.limit]
 
-    print(f'发现子目录 {len(child_dirs)} 个，开始只读并发体检（workers={args.workers}）...')
-    records: list[dict] = []
+    print(f'[short_drama] 发现子目录 {len(child_dirs)} 个，开始只读并发体检（workers={args.workers}）...')
     scan_errors: list[dict] = []
-
-    # 按原始目录顺序回填结果，保证去重保留优先级确定性
     ordered_slots: list[dict | None] = [None] * len(child_dirs)
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         future_map = {
@@ -138,7 +133,7 @@ def _run_scan(args: argparse.Namespace) -> int:
     summary = aggregated.get('summary') or {}
     multi_items = [it for it in (aggregated.get('items') or []) if it.get('isMultiSeason')]
 
-    print('\n=== 夸克目录只读体检报告 ===')
+    print('\n=== 夸克短剧目录只读体检报告 ===')
     print(f'父目录 FID：{args.parent_fid}')
     print(f'子目录总数：{len(child_dirs)}（成功解析 {len(records)}，拉取失败 {len(scan_errors)}）')
     print(f'格式分布：{dict(format_counter)}')
@@ -185,6 +180,7 @@ def _run_scan(args: argparse.Namespace) -> int:
         out_path = Path(args.json_out).expanduser().resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         report_payload = {
+            'mode': 'short_drama',
             'parentFid': args.parent_fid,
             'totalDirs': len(child_dirs),
             'parsedCount': len(records),
@@ -217,6 +213,210 @@ def _run_scan(args: argparse.Namespace) -> int:
         print(f'\n体检 JSON 已写入：{out_path}')
 
     return 1 if scan_errors else 0
+
+
+def _run_scan_textbook_pdf(args: argparse.Namespace) -> int:
+    """
+    教材/教辅 PDF 模式：只读两级递归体检，检查平铺目录、空目录、广告文件名、重名冲突与同大小重复副本。
+
+    params:
+        args: argparse 解析后的命令行参数
+    return: 进程退出码（0 表示成功，非 0 表示扫描失败）
+    """
+    from utils.kuake import extract_file_list
+    from apps.BDM.kuake.services import create_kuake_service
+    from apps.BDM.kuake.textbook_parser import AD_FILENAME_PATTERN, strip_pdf_ad_tags
+
+    kuake = create_kuake_service()
+    root_resp = kuake.list_all_files(pdir_fid=args.parent_fid, size=100, max_pages=20)
+    if not root_resp.ok:
+        print(f'[ERROR] 扫描根目录 {args.parent_fid} 失败：{root_resp.message or root_resp.code}', file=sys.stderr)
+        return 2
+
+    skip_fids = {str(x).strip() for x in (args.skip_series_fid or []) if str(x).strip()}
+    series_dirs = [
+        (str(it.get('fid') or '').strip(), str(it.get('file_name') or '').strip())
+        for it in extract_file_list(root_resp)
+        if it.get('dir') and it.get('fid')
+    ]
+    if args.limit and args.limit > 0:
+        series_dirs = series_dirs[:args.limit]
+
+    print(f'[textbook_pdf] 发现一级系列目录 {len(series_dirs)} 个，开始只读两级并发体检（workers={args.workers}）...')
+    scan_errors: list[dict] = []
+
+    def _list_dir(fid: str):
+        resp = kuake.list_all_files(pdir_fid=fid, size=100, max_pages=30)
+        if not resp.ok:
+            raise RuntimeError(f'{resp.code} {resp.message}')
+        return extract_file_list(resp)
+
+    series_children: list[list[dict]] = [[] for _ in series_dirs]
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futs = {pool.submit(_list_dir, fid): (idx, fid, name) for idx, (fid, name) in enumerate(series_dirs)}
+        for fut in as_completed(futs):
+            idx, fid, name = futs[fut]
+            try:
+                series_children[idx] = fut.result()
+            except Exception as exc:
+                scan_errors.append({'dirFid': fid, 'dirName': name, 'error': str(exc)})
+
+    flat_series: list[dict] = []
+    skipped_series: list[dict] = []
+    grade_jobs: list[tuple[str, str, str, str]] = []
+    leaf_file_groups: list[tuple[str, str, list[dict]]] = []
+
+    for (s_fid, s_name), items in zip(series_dirs, series_children):
+        if s_fid in skip_fids:
+            skipped_series.append({'dirFid': s_fid, 'dirName': s_name})
+            continue
+        sub_dirs = [it for it in items if it.get('dir') and it.get('fid')]
+        direct_files = [it for it in items if not it.get('dir')]
+        if not sub_dirs and direct_files:
+            flat_series.append({'dirFid': s_fid, 'dirName': s_name, 'fileCount': len(direct_files)})
+            leaf_file_groups.append((s_name, s_fid, direct_files))
+        else:
+            for sd in sub_dirs:
+                grade_jobs.append((s_fid, s_name, str(sd['fid']), str(sd.get('file_name') or '')))
+
+    grade_slots: list[tuple[str, str, list[dict]] | None] = [None] * len(grade_jobs)
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futs = {
+            pool.submit(_list_dir, g_fid): (idx, s_name, g_fid, g_name)
+            for idx, (_, s_name, g_fid, g_name) in enumerate(grade_jobs)
+        }
+        for fut in as_completed(futs):
+            idx, s_name, g_fid, g_name = futs[fut]
+            try:
+                grade_slots[idx] = (f'{s_name} / {g_name}', g_fid, fut.result())
+            except Exception as exc:
+                scan_errors.append({'dirFid': g_fid, 'dirName': f'{s_name} / {g_name}', 'error': str(exc)})
+
+    for slot in grade_slots:
+        if slot is not None:
+            leaf_file_groups.append(slot)
+
+    ext_counter = Counter()
+    ad_token_counter = Counter()
+    empty_dirs: list[dict] = []
+    rename_needed_count = 0
+    rename_collisions: list[dict] = []
+    dup_copy_candidates: list[dict] = []
+    tiny_files: list[dict] = []
+    total_files = 0
+    total_bytes = 0
+    non_empty_grade_dirs = 0
+
+    for label, dfid, items in leaf_file_groups:
+        files = [it for it in items if not it.get('dir')]
+        if not files:
+            empty_dirs.append({'dirFid': dfid, 'dirName': label})
+            continue
+        if ' / ' in label:
+            non_empty_grade_dirs += 1
+
+        cleaned_map: dict[str, list[str]] = defaultdict(list)
+        size_map: dict[int, list[dict]] = defaultdict(list)
+        for f in files:
+            total_files += 1
+            fname = str(f.get('file_name') or '')
+            fsize = int(f.get('size') or 0)
+            total_bytes += fsize
+            ext = Path(fname).suffix.lower() or '<noext>'
+            ext_counter[ext] += 1
+            if fsize < 100 * 1024:
+                tiny_files.append({'dirName': label, 'fileName': fname, 'size': fsize, 'fid': str(f.get('fid') or '')})
+            for tok in AD_FILENAME_PATTERN.findall(fname):
+                ad_token_counter[tok] += 1
+            cleaned = strip_pdf_ad_tags(fname)
+            if cleaned != fname:
+                rename_needed_count += 1
+            cleaned_map[cleaned].append(fname)
+            size_map[fsize].append({'fileName': fname, 'fid': str(f.get('fid') or ''), 'size': fsize})
+
+        for cname, olds in cleaned_map.items():
+            if len(olds) > 1:
+                rename_collisions.append({'dirName': label, 'cleanedName': cname, 'originals': olds})
+        for fsize, group in size_map.items():
+            if len(group) > 1 and any(re.search(r'\(\d+\)|（\d+）|副本', g['fileName']) for g in group):
+                dup_copy_candidates.append({'dirName': label, 'size': fsize, 'files': group})
+
+    print('\n=== 夸克教材 PDF 目录只读体检报告 ===')
+    print(f'根目录 FID：{args.parent_fid}')
+    print(f'一级系列目录：{len(series_dirs)} 个（指定略过 {len(skipped_series)} 个，平铺无年级子目录 {len(flat_series)} 个）')
+    print(f'二级年级目录：{len(grade_jobs)} 个（非空有效 {non_empty_grade_dirs} 个，空目录 {len(empty_dirs)} 个，拉取失败 {len(scan_errors)} 个）')
+    print(f'总文件数：{total_files} 个（{total_bytes / (1024 ** 3):.2f} GB），扩展名分布：{dict(ext_counter)}')
+    print(
+        f'待清洗广告文件名：{rename_needed_count} 个 | 清洗重名冲突：{len(rename_collisions)} 处 | '
+        f'疑似重复副本：{len(dup_copy_candidates)} 组 | 极小文件(<100KB)：{len(tiny_files)} 个'
+    )
+
+    if ad_token_counter:
+        print('\n--- 广告标记分布 ---')
+        for tok, cnt in ad_token_counter.most_common(20):
+            print(f'  {cnt:4d}x  {tok}')
+
+    if flat_series:
+        print('\n--- 平铺系列目录（建议先按年级拆分重建子目录）---')
+        for fs in flat_series:
+            print(f'  - {fs["dirName"]} ({fs["dirFid"]}): {fs["fileCount"]} 个文件')
+
+    if empty_dirs:
+        print('\n--- 空目录清单（打包时自动放弃）---')
+        for ed in empty_dirs:
+            print(f'  - {ed["dirName"]} ({ed["dirFid"]})')
+
+    if dup_copy_candidates:
+        print('\n--- 疑似同大小重复副本 ---')
+        for dup in dup_copy_candidates:
+            names = ', '.join(f'{x["fileName"]} ({x["fid"]})' for x in dup['files'])
+            print(f'  - {dup["dirName"]} [{dup["size"]} bytes]: {names}')
+
+    if rename_collisions:
+        print('\n--- [WARN] 清洗后同目录重名冲突 ---')
+        for col in rename_collisions:
+            print(f'  - {col["dirName"]} -> {col["cleanedName"]}: {col["originals"]}')
+
+    if scan_errors:
+        print('\n--- 拉取异常目录 ---')
+        for err in scan_errors:
+            print(f'  - {err["dirName"]} ({err["dirFid"]})：{err["error"]}')
+
+    if args.json_out:
+        out_path = Path(args.json_out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            'mode': 'textbook_pdf',
+            'parentFid': args.parent_fid,
+            'seriesCount': len(series_dirs),
+            'skippedSeries': skipped_series,
+            'flatSeries': flat_series,
+            'gradeDirCount': len(grade_jobs),
+            'nonEmptyGradeDirs': non_empty_grade_dirs,
+            'emptyDirs': empty_dirs,
+            'totalFiles': total_files,
+            'totalBytes': total_bytes,
+            'extDistribution': dict(ext_counter),
+            'renameNeededCount': rename_needed_count,
+            'adTokens': dict(ad_token_counter),
+            'renameCollisions': rename_collisions,
+            'dupCopyCandidates': dup_copy_candidates,
+            'tinyFiles': tiny_files,
+            'scanErrors': scan_errors,
+        }
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(f'\n体检 JSON 已写入：{out_path}')
+
+    return 1 if scan_errors else 0
+
+
+def _run_scan(args: argparse.Namespace) -> int:
+    """按 `--mode` 分发执行短剧或教材 PDF 只读体检。"""
+    backend_dir = _locate_backend_dir(args.backend_dir)
+    _setup_django(backend_dir, migrate_memory_db=False)
+    if args.mode == 'textbook_pdf':
+        return _run_scan_textbook_pdf(args)
+    return _run_scan_short_drama(args)
 
 
 def _collect_target_zips(bundle_path: Path) -> list[Path]:
@@ -337,7 +537,7 @@ def _run_validate(args: argparse.Namespace) -> int:
     print('\n=== 导入包全量校验汇总 ===')
     print(
         f'批次总数：{len(targets)} | 商品总数：{total_items} | 通过：{total_valid} | '
-        f'错误：{total_errors} | 缺试看第1集：{total_missing_preview} | 缺主图：{total_missing_image}'
+        f'错误：{total_errors} | 缺试看/试用文件：{total_missing_preview} | 缺主图：{total_missing_image}'
     )
     if oversize_files:
         print(f'[WARN] 超出单包体积上限（{max_mb:.1f} MB）：{", ".join(oversize_files)}')
@@ -353,13 +553,13 @@ def _run_validate(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     """
-    构造命令行参数解析器，支持 scan（只读体检）与 validate（分批包校验）两个子命令。
+    构造命令行参数解析器，支持 scan（多品类只读体检）与 validate（分批包校验）两个子命令。
 
     params: 无
     return: 配置完成的 ArgumentParser 实例
     """
     parser = argparse.ArgumentParser(
-        description='夸克网盘资源目录只读体检与 goofish-product-import/v1 分批导入包自动校验工具',
+        description='夸克网盘多品类资源目录只读体检与 goofish-product-import/v1 分批导入包自动校验工具',
     )
     parser.add_argument(
         '--backend-dir',
@@ -368,10 +568,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest='command', required=True)
 
-    scan_parser = subparsers.add_parser('scan', help='只读并发体检夸克父目录并推演清洗结果')
+    scan_parser = subparsers.add_parser('scan', help='只读并发体检夸克父目录并推演清洗/治理结果')
+    scan_parser.add_argument(
+        '--mode',
+        default='short_drama',
+        choices=('short_drama', 'textbook_pdf'),
+        help='体检模式：short_drama（短剧/影视）或 textbook_pdf（教材/教辅 PDF）',
+    )
     scan_parser.add_argument('--parent-fid', required=True, help='夸克父目录 FID')
+    scan_parser.add_argument(
+        '--skip-series-fid',
+        action='append',
+        default=[],
+        help='教材模式下可选略过的一级系列目录 FID（可重复传入）',
+    )
     scan_parser.add_argument('--workers', type=int, default=8, help='并发扫描线程数（默认 8）')
-    scan_parser.add_argument('--limit', type=int, default=0, help='可选限制扫描子目录数量，0 表示全量')
+    scan_parser.add_argument('--limit', type=int, default=0, help='可选限制扫描目录数量，0 表示全量')
     scan_parser.add_argument('--json-out', default='', help='可选输出结构化体检报告 JSON 路径')
 
     val_parser = subparsers.add_parser('validate', help='在内存数据库中全量预检导出的 ZIP/JSON 导入包')
